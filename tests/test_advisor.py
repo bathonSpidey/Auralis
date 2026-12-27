@@ -37,10 +37,10 @@ class TestClaudeAdvisor:
 
     def test_sends_prompt_on_stdin_with_no_tools_and_no_persistence(self):
         run = FakeRun(envelope(structured_output={}))
-        make_advisor(run, model="claude-sonnet-5-5").advise("sys", "the prompt", SCHEMA)
+        make_advisor(run, model="claude-sonnet-5-6").advise("sys", "the prompt", SCHEMA)
         args, stdin = run.calls[0]
         assert stdin == "the prompt"
-        assert args[args.index("--model") + 1] == "claude-sonnet-5-5"
+        assert args[args.index("--model") + 1] == "claude-sonnet-5-6"
         assert args[args.index("--system-prompt") + 1] == "sys"
         assert json.loads(args[args.index("--json-schema") + 1]) == SCHEMA
         assert args[args.index("--tools") + 1] == ""

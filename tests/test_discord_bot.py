@@ -7,7 +7,15 @@ import pytest
 
 from discord_bot import bot as bot_module
 from discord_bot import format as say
-from discord_bot.bot import AuralisBot, Settings, parse_time, seconds_until
+from discord_bot.bot import (
+    AuralisBot,
+    Settings,
+    parse_time,
+    parse_weekly,
+    seconds_until,
+    seconds_until_weekly,
+    serve,
+)
 from web.jobs import JobQueue
 
 OWNER, GUILD, CHANNEL = 111, 222, 333
@@ -468,3 +476,92 @@ class TestDigestNeverStartsMusic:
         drive(bot, queue, bot.post_digest())
         assert seen[0].source == "digest" and seen[0].device_id == "queue-only"
         assert sent and sent[0]["content"].startswith("**Today's song**")
+
+
+class TestWeeklyTiming:
+    def test_parses_day_and_time(self):
+        assert parse_weekly("sun 10:00") == (6, clock_time(10, 0))
+        assert parse_weekly("Monday 07:30") == (0, clock_time(7, 30))
+        assert parse_weekly("off") is None and parse_weekly("") is None
+
+    def test_next_sunday_morning(self):
+        saturday = datetime(2026, 12, 26, 12, 0)
+        assert seconds_until_weekly(6, clock_time(10, 0), saturday) == 22 * 3600
+
+    def test_after_ten_on_sunday_means_next_week(self):
+        sunday = datetime(2026, 12, 27, 11, 0)
+        wait = seconds_until_weekly(6, clock_time(10, 0), sunday)
+        assert wait == 7 * 24 * 3600 - 3600
+
+    def test_on_by_default_on_sunday_at_ten(self, monkeypatch):
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "t")
+        monkeypatch.setenv("DISCORD_GUILD_ID", "1")
+        monkeypatch.setenv("DISCORD_USER_ID", "2")
+        monkeypatch.delenv("AURALIS_WEEKLY_TIME", raising=False)
+        assert Settings.from_env().weekly == (6, clock_time(10, 0))
+
+
+class TestWeeklyPost:
+    def test_runs_a_weekly_job_and_posts_the_playlist(self):
+        seen = []
+
+        def runner(job, progress):
+            seen.append(job)
+            return {"kind": "weekly", "outcome": PLAYLIST}
+
+        bot, queue = make_bot(runner, channel_id=CHANNEL)
+        sent = []
+
+        class Channel:
+            async def send(self, **kwargs):
+                sent.append(kwargs)
+
+        async def channel():
+            return Channel()
+
+        bot._channel = channel
+        drive(bot, queue, bot.post_weekly())
+        assert seen[0].kind == "weekly" and seen[0].source == "weekly"
+        assert sent[0]["content"].startswith("**Your weekly playlist is fresh**")
+        assert sent[0]["embed"].title == PLAYLIST["name"]
+
+
+class FlakyBot:
+    """Fails to connect `failures` times, then runs until closed."""
+
+    def __init__(self, failures, error=OSError("certificate is not yet valid")):
+        self.settings = SimpleNamespace(token="t")
+        self.failures, self.error = failures, error
+        self.starts = self.closes = self.clears = 0
+
+    async def start(self, token):
+        self.starts += 1
+        if self.starts <= self.failures:
+            raise self.error
+
+    async def close(self):
+        self.closes += 1
+
+    def clear(self):
+        self.clears += 1
+
+
+class TestServeRecovers:
+    def test_retries_a_failed_start_with_a_growing_wait(self):
+        bot, waits = FlakyBot(failures=3), []
+
+        async def sleep(seconds):
+            waits.append(seconds)
+
+        asyncio.run(serve(bot, sleep=sleep))
+        assert bot.starts == 4 and bot.clears == 3
+        assert waits == [15, 30, 60]
+
+    def test_a_bad_token_is_not_retried(self):
+        bot = FlakyBot(failures=5, error=bot_module.discord.LoginFailure("bad"))
+
+        async def sleep(seconds):
+            raise AssertionError("should not wait")
+
+        asyncio.run(serve(bot, sleep=sleep))
+        assert bot.starts == 1

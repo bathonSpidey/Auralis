@@ -15,7 +15,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from datetime import time as clock_time
-from typing import Literal, Optional
+from typing import Literal, Optional, Tuple
 
 import discord
 from discord import app_commands
@@ -28,6 +28,12 @@ logger = logging.getLogger(__name__)
 
 SOURCE = "discord"
 DIGEST_SOURCE = "digest"
+WEEKLY_SOURCE = "weekly"
+WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+# After a failed start (no network yet, or a clock not yet synced after a
+# reboot: the Pi has no clock battery), wait this long, doubling to the cap.
+RETRY_FIRST_SECONDS = 15
+RETRY_MAX_SECONDS = 600
 POLL_SECONDS = 3
 # A slash command can edit its reply for 15 minutes; stop a little before.
 MAX_WAIT_SECONDS = 14 * 60
@@ -40,6 +46,7 @@ class Settings:
     user_id: int
     channel_id: Optional[int] = None
     digest_time: Optional[clock_time] = None
+    weekly: Optional[Tuple[int, clock_time]] = None  # (weekday, time)
 
     @classmethod
     def from_env(cls) -> Optional["Settings"]:
@@ -59,6 +66,7 @@ class Settings:
             user_id=int(user),
             channel_id=int(channel) if channel else None,
             digest_time=parse_time(os.getenv("AURALIS_DIGEST_TIME", "08:30")),
+            weekly=parse_weekly(os.getenv("AURALIS_WEEKLY_TIME", "sun 10:00")),
         )
 
 
@@ -69,6 +77,28 @@ def parse_time(text: str) -> Optional[clock_time]:
         return None
     hour, minute = text.split(":")
     return clock_time(int(hour), int(minute))
+
+
+def parse_weekly(text: str) -> Optional[Tuple[int, clock_time]]:
+    """'sun 10:00' -> (6, 10:00); empty or 'off' turns the weekly playlist off."""
+    text = (text or "").strip().lower()
+    if text in ("", "off", "no", "false"):
+        return None
+    day, at = text.split()
+    return WEEKDAYS.index(day[:3]), parse_time(at)
+
+
+def seconds_until_weekly(
+    weekday: int, at: clock_time, now: Optional[datetime] = None
+) -> float:
+    """Seconds to the next `weekday` (Monday = 0) at `at`, local clock."""
+    now = now or datetime.now()
+    target = datetime.combine(now.date(), at) + timedelta(
+        days=(weekday - now.weekday()) % 7
+    )
+    if target <= now:
+        target += timedelta(days=7)
+    return (target - now).total_seconds()
 
 
 def seconds_until(at: clock_time, now: Optional[datetime] = None) -> float:
@@ -200,6 +230,7 @@ class AuralisBot(discord.Client):
         self.dj = dj  # set after construction: the DJ announces through this bot
         self.tree = app_commands.CommandTree(self)
         self._digest: Optional[asyncio.Task] = None
+        self._weekly: Optional[asyncio.Task] = None
         self._register()
 
     # ── lifecycle ───────────────────────────────────────────────────────
@@ -210,10 +241,13 @@ class AuralisBot(discord.Client):
         await self.tree.sync(guild=guild)
         if self.settings.digest_time and self.settings.channel_id:
             self._digest = asyncio.create_task(self._digest_loop())
+        if self.settings.weekly and self.settings.channel_id:
+            self._weekly = asyncio.create_task(self._weekly_loop())
 
     async def close(self):
-        if self._digest:
-            self._digest.cancel()
+        for task in (self._digest, self._weekly):
+            if task:
+                task.cancel()
         await super().close()
 
     async def on_ready(self):
@@ -262,6 +296,12 @@ class AuralisBot(discord.Client):
             minutes: Optional[app_commands.Range[int, 10, 180]] = None,
         ):
             await self.handle_dj(interaction, action, minutes)
+
+        @self.tree.command(
+            name="weekly", description="Refresh Discover Weekly by Auralis now"
+        )
+        async def weekly(interaction: discord.Interaction):
+            await self._run(interaction, "Refreshing your weekly playlist", "weekly")
 
         @self.tree.command(name="history", description="What Auralis made recently")
         async def history(
@@ -379,6 +419,37 @@ class AuralisBot(discord.Client):
             except Exception:  # one bad day must not stop the loop
                 logger.exception("Daily song failed")
 
+    # ── the weekly playlist ─────────────────────────────────────────────
+    async def _weekly_loop(self):
+        weekday, at = self.settings.weekly
+        while True:
+            await asyncio.sleep(seconds_until_weekly(weekday, at))
+            try:
+                await self.post_weekly()
+            except Exception:  # one bad week must not stop the loop
+                logger.exception("Weekly playlist failed")
+
+    async def post_weekly(self):
+        channel = await self._channel()
+        try:
+            job = self.queue.submit("weekly", source=WEEKLY_SOURCE, depth="deep")
+        except QueueFull as e:
+            await channel.send(embed=say.failure_embed(f"Weekly playlist: {e}"))
+            return
+
+        async def ignore(snapshot):
+            return None
+
+        snapshot = await self._wait(job.id, ignore)
+        result = self._result("playlist", snapshot)
+        if snapshot["status"] == DONE:
+            result["content"] = "\n".join(
+                part
+                for part in ("**Your weekly playlist is fresh**", result["content"])
+                if part
+            )
+        await channel.send(**_without_none(result))
+
     async def post_digest(self):
         channel = await self._channel()
         try:
@@ -425,17 +496,29 @@ def _without_none(kwargs: dict) -> dict:
     return {k: v for k, v in kwargs.items() if v is not None}
 
 
-async def serve(bot: AuralisBot) -> None:
-    """Run the bot until it is closed. A bad token or no network is logged; it
-    never takes the web page down."""
-    try:
-        await bot.start(bot.settings.token)
-    except discord.LoginFailure:
-        logger.error("Discord login failed: check DISCORD_BOT_TOKEN")
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        logger.exception("The Discord bot stopped")
+async def serve(bot: AuralisBot, sleep=asyncio.sleep) -> None:
+    """Run the bot until it is closed; it never takes the web page down.
+
+    A bad token stops it for good. Anything else (no network yet, or after a
+    reboot a clock so far behind that Discord's certificate looks not yet
+    valid) is retried with a growing wait, so the bot comes back by itself."""
+    delay = RETRY_FIRST_SECONDS
+    while True:
+        try:
+            await bot.start(bot.settings.token)
+            return  # closed on purpose
+        except discord.LoginFailure:
+            logger.error("Discord login failed: check DISCORD_BOT_TOKEN")
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("The Discord bot stopped; retrying in %ss", delay)
+        with contextlib.suppress(Exception):
+            await bot.close()
+        bot.clear()  # discord.py: a closed client may start again after this
+        await sleep(delay)
+        delay = min(delay * 2, RETRY_MAX_SECONDS)
 
 
 def lifespan_for(bot: Optional[AuralisBot] = None, dj=None):

@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from agent.auralis import Auralis, AuralisError
+from agent.auralis import WEEKLY_NAME, Auralis, AuralisError
 from agent.depth import PLANS, Depth
 from agent.schemas import PlaylistOutcome, SongOutcome, TrackInfo
 from auralis_mcp.session import RunSession
@@ -90,6 +90,22 @@ class FakeSpotify:
 
     def queue_track(self, uri, device_id=None):
         self.queued.append(uri)
+
+    # the weekly playlist
+    weekly = None  # the standing playlist, once it exists
+    plays = ()
+
+    def recent_plays(self):
+        return list(self.plays)
+
+    def find_own_playlist(self, name):
+        return self.weekly
+
+    def replace_playlist_items(self, playlist_id, uris):
+        self.replaced = (playlist_id, list(uris))
+
+    def update_playlist_details(self, playlist_id, description):
+        self.described = (playlist_id, description)
 
 
 class ScriptedAdvisor:
@@ -949,3 +965,56 @@ class TestDefaultDevice:
         outcome = auralis.playlist_generator("upbeat")
         assert outcome.playback == "playing"
         assert spotify.played == [("playlist", "spotify:playlist:p1", None)]
+
+
+class TestWeeklyPlaylist:
+    def preview(self, tmp_path, spotify=None):
+        store = make_store(tmp_path)
+        auralis, spotify, advisor = make_auralis(tmp_path, spotify=spotify, store=store)
+        return (
+            auralis,
+            spotify,
+            advisor,
+            store,
+            auralis.playlist_generator("upbeat", dry_run=True),
+        )
+
+    def test_the_first_week_creates_the_playlist(self, tmp_path):
+        auralis, spotify, _, store, preview = self.preview(tmp_path)
+        result = auralis.publish_weekly(preview, "weekly prompt")
+        assert spotify.created == [WEEKLY_NAME]
+        assert spotify.replaced == ("p1", [t.uri for t in preview.tracks])
+        assert result.name == WEEKLY_NAME and result.dry_run is False
+        assert result.playback == "none"  # never starts music
+        [entry] = store.history()
+        assert entry["source"] == "weekly"
+
+    def test_later_weeks_refill_the_same_playlist(self, tmp_path):
+        spotify = FakeSpotify()
+        spotify.weekly = Playlist(
+            id="w1", href="h", uri="spotify:playlist:w1", name=WEEKLY_NAME
+        )
+        auralis, spotify, _, _, preview = self.preview(tmp_path, spotify)
+        result = auralis.publish_weekly(preview, "weekly prompt")
+        assert spotify.created == []
+        assert spotify.replaced[0] == "w1" and spotify.described[0] == "w1"
+        assert result.playlist_url.endswith("/w1")
+
+    def test_the_prompt_lists_the_songs_on_repeat(self, tmp_path):
+        spotify = FakeSpotify()
+        spotify.plays = [make_song("Loop", "Band")] * 3 + [make_song("Once", "Band")]
+        auralis, _, _ = make_auralis(tmp_path, spotify=spotify)
+        text = auralis._week_on_repeat()
+        assert "Loop by Band (3 plays)" in text
+        assert "Once" not in text  # one play is not "on repeat"
+        assert "a recent top track" in text  # the 4-week top fills in
+
+    def test_a_spotify_failure_only_drops_the_repeats(self, tmp_path):
+        spotify = FakeSpotify()
+
+        def fail():
+            raise SpotifyError(500, "down")
+
+        spotify.recent_plays = fail
+        auralis, _, _ = make_auralis(tmp_path, spotify=spotify)
+        assert auralis._week_on_repeat() == ""

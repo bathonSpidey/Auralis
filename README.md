@@ -47,7 +47,7 @@ The rules are enforced in code, not in the prompt. The only way to create a play
 | `/dj [on/off/status] [minutes]`                  | DJ mode: queue a fresh song every so often while you listen. |
 | `/history [count]`                               | The most recent suggestions.                                 |
 
-A song comes with a Spotify card (a short preview) and the buttons **Like**, **Less like this**, **Queue it** (when Spotify was closed) and **Another one**. If `DISCORD_CHANNEL_ID` is set, a song is posted there every day at `AURALIS_DIGEST_TIME` (default 08:30, local time; `off` disables it).
+A song comes with a Spotify card (a short preview) and the buttons **Like**, **Less like this**, **Queue it** (when Spotify was closed) and **Another one**. If `DISCORD_CHANNEL_ID` is set, a song is posted there every day at `AURALIS_DIGEST_TIME` (default 08:30, local time; `off` disables it). Every Sunday at 10:00 (`AURALIS_WEEKLY_TIME`, e.g. `sun 10:00`; `off` disables it) Auralis refills one standing playlist, **Discover Weekly by Auralis**, with songs trending in Germany, India, Japan, the US and worldwide, viral picks, and the songs you played most that week, then posts it there. `/weekly` refreshes it on demand.
 
 ## Setup
 
@@ -76,6 +76,7 @@ pip install -r requirements.txt
    DISCORD_USER_ID=<the one user allowed to command it>
    DISCORD_CHANNEL_ID=<channel for the daily song>
    AURALIS_DIGEST_TIME=08:30                # or "off"
+   AURALIS_WEEKLY_TIME=sun 10:00            # or "off"
    ```
 
 3. **Log in to Spotify once**, on a machine with a browser: `python -m spotify.login` (use `--manual` if the browser is on another machine, `--check` to verify). The token is saved in the data directory and can be copied to the server.

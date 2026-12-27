@@ -13,7 +13,7 @@ import tempfile
 import time
 from typing import Callable, Optional, Protocol, Sequence
 
-DEFAULT_MODEL = "claude-sonnet-5-5"
+DEFAULT_MODEL = "claude-sonnet-5-6"
 
 RunFn = Callable[[list, str], str]
 

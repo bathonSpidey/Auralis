@@ -62,6 +62,8 @@ def make_runner(auralis, queue_get: Callable[[str], Optional[Job]]):
                 source=job.source,
                 progress=progress,
             )
+        elif job.kind == "weekly":
+            outcome = auralis.weekly_playlist(progress=progress, source=job.source)
         elif job.kind == "song":
             note = {"hint": job.prompt} if job.prompt else {}
             outcome = auralis.song_of_the_moment_suggestion(

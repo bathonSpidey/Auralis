@@ -364,3 +364,58 @@ class TestFindDevice:
         spotify, _ = make_spotify(self.devices())
         assert spotify.find_device("garage") is None
         assert spotify.find_device("  ") is None
+
+
+class TestWeeklyPlaylistHelpers:
+    def test_recent_plays_keeps_repeats(self):
+        items = [{"track": track("1", "One")}, {"track": track("1", "One")}]
+        spotify, _ = make_spotify(
+            {("GET", "/me/player/recently-played"): ok({"items": items})}
+        )
+        assert [s.name for s in spotify.recent_plays()] == ["One", "One"]
+
+    def test_finds_only_the_listeners_own_playlist_by_exact_name(self):
+        def playlist(pid, name, owner):
+            return {
+                "id": pid,
+                "href": "h",
+                "uri": f"spotify:playlist:{pid}",
+                "name": name,
+                "owner": {"id": owner},
+            }
+
+        spotify, _ = make_spotify(
+            {
+                ("GET", "/me"): ok({"id": "me"}),
+                ("GET", "/me/playlists"): ok(
+                    {
+                        "items": [
+                            playlist("a", "Weekly", "someone-else"),
+                            playlist("b", "Weekly 2", "me"),
+                            playlist("c", "Weekly", "me"),
+                        ],
+                        "next": None,
+                    }
+                ),
+            }
+        )
+        assert spotify.find_own_playlist("Weekly").id == "c"
+        assert spotify.find_own_playlist("Missing") is None
+
+    def test_replace_puts_the_first_hundred_then_adds_the_rest(self):
+        spotify, session = make_spotify(
+            {
+                ("PUT", "/playlists/p/items"): ok({}),
+                ("POST", "/playlists/p/items"): ok({}),
+            }
+        )
+        uris = [f"spotify:track:{n}" for n in range(130)]
+        spotify.replace_playlist_items("p", uris)
+        put, post = session.calls
+        assert put["method"] == "PUT" and put["json"]["uris"] == uris[:100]
+        assert post["method"] == "POST" and post["json"]["uris"] == uris[100:]
+
+    def test_replace_with_few_songs_is_one_call(self):
+        spotify, session = make_spotify({("PUT", "/playlists/p/items"): ok({})})
+        spotify.replace_playlist_items("p", ["spotify:track:1"])
+        assert len(session.calls) == 1

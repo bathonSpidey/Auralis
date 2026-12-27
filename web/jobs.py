@@ -21,7 +21,7 @@ class QueueFull(RuntimeError):
 @dataclass
 class Job:
     id: str
-    kind: str  # playlist | song | commit
+    kind: str  # playlist | song | weekly | commit
     prompt: str = ""
     depth: str = "auto"
     device_id: Optional[str] = None
@@ -36,7 +36,7 @@ class Job:
     result: Optional[dict] = None
     error: Optional[str] = None
     committed: bool = False
-    source: str = "web"  # who asked: web | discord | digest
+    source: str = "web"  # who asked: web | discord | digest | weekly
 
 
 Runner = Callable[[Job, Callable[[str], None]], dict]

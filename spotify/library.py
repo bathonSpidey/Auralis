@@ -77,6 +77,13 @@ class Spotify:
         songs = [_to_song(item.get("track")) for item in body.get("items", [])]
         return _dedupe([song for song in songs if song])
 
+    def recent_plays(self, limit: int = 50) -> List[Song]:
+        """Every recent play, repeats kept, so plays can be counted. Spotify
+        only remembers the last 50."""
+        body = self.client.get("/me/player/recently-played", {"limit": min(limit, 50)})
+        songs = [_to_song(item.get("track")) for item in body.get("items", [])]
+        return [song for song in songs if song]
+
     def top_tracks(
         self, limit: int = 20, time_range: str = "medium_term"
     ) -> List[Song]:
@@ -174,6 +181,33 @@ class Spotify:
                 f"/playlists/{playlist_id}/items",
                 json={"uris": list(uris[start : start + _PLAYLIST_ADD_BATCH])},
             )
+
+    def find_own_playlist(self, name: str) -> Optional[Playlist]:
+        """The listener's own playlist with exactly this name, if any."""
+        me = self.me().get("id")
+        for item in self.client.get_all("/me/playlists", max_items=500):
+            if (
+                item
+                and item.get("name") == name
+                and ((item.get("owner") or {}).get("id") == me)
+            ):
+                return Playlist(**item)
+        return None
+
+    def replace_playlist_items(self, playlist_id: str, uris: Sequence[str]) -> None:
+        """Make the playlist hold exactly `uris`, in order."""
+        uris = list(uris)
+        self.client.put(
+            f"/playlists/{playlist_id}/items",
+            json={"uris": uris[:_PLAYLIST_ADD_BATCH]},
+        )
+        self.add_to_playlist(playlist_id, uris[_PLAYLIST_ADD_BATCH:])
+
+    def update_playlist_details(self, playlist_id: str, description: str) -> None:
+        self.client.put(
+            f"/playlists/{playlist_id}",
+            json={"description": description[:_DESCRIPTION_LIMIT]},
+        )
 
     def build_playlist(
         self, name: str, songs: Sequence[Tuple[str, str]], description: str = ""

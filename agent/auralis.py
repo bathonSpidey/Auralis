@@ -39,6 +39,18 @@ CURRENT_DEVICE = "current"
 # Songs that must never start music, only join a queue that is already running
 # (the daily song and the DJ).
 QUEUE_ONLY = "queue-only"
+WEEKLY_NAME = "Discover Weekly by Auralis"
+WEEKLY_SOURCE = "weekly"
+WEEKLY_PROMPT = (
+    "The listener's weekly discovery playlist, about 2 hours long. Search the web "
+    "for what is trending RIGHT NOW (this week's charts, not last year's): the "
+    "current top songs in Germany, India, Japan and the US, the global chart, "
+    "and songs going viral (TikTok, Reels, Shorts). Pick a random-feeling but "
+    "flowing mix across those countries and languages, mostly songs the "
+    "listener does not know yet. Also bring back a few of the songs the "
+    "listener played most this past week (listed below) as anchors, spread "
+    "through the playlist rather than bunched together."
+)
 CURATOR_BUDGET_USD = 3.0
 SONG_BUDGET_USD = 3.0
 
@@ -377,6 +389,81 @@ class Auralis:
         if self.store:
             result.id = self.store.record_song(result, Depth(depth).value, source)
         return result
+
+    def weekly_playlist(
+        self, progress: Progress = None, source: str = WEEKLY_SOURCE
+    ) -> PlaylistOutcome:
+        """Refill the one standing weekly playlist: fresh charts and viral songs
+        from the web, plus the listener's own repeats of the past week."""
+        prompt = WEEKLY_PROMPT + self._week_on_repeat()
+        preview = self.playlist_generator(
+            prompt, depth=Depth.DEEP, dry_run=True, source=source, progress=progress
+        )
+        return self.publish_weekly(preview, prompt, source)
+
+    def publish_weekly(
+        self, preview: PlaylistOutcome, prompt: str, source: str = WEEKLY_SOURCE
+    ) -> PlaylistOutcome:
+        """Put a previewed playlist into the weekly playlist, replacing last
+        week's songs. The playlist is found by name, created the first time."""
+        description = (
+            "Fresh every Sunday: trending in Germany, India, Japan, the US and "
+            "worldwide, viral picks, and your week on repeat. Updated "
+            f"{datetime.now():%d %b %Y}."
+        )
+        playlist = self.spotify.find_own_playlist(WEEKLY_NAME)
+        if playlist is None:
+            playlist = self.spotify.create_playlist(WEEKLY_NAME, description)
+        else:
+            self.spotify.update_playlist_details(playlist.id, description)
+        self.spotify.replace_playlist_items(
+            playlist.id, [t.uri for t in preview.tracks]
+        )
+        result = preview.model_copy(
+            update={
+                "name": WEEKLY_NAME,
+                "playlist_url": playlist.url,
+                "playback": "none",
+                "dry_run": False,
+            }
+        )
+        if self.store:
+            result.id = self.store.record_playlist(
+                result, prompt, Depth.DEEP.value, source
+            )
+        return result
+
+    def _week_on_repeat(self, limit: int = 12) -> str:
+        """The songs played most lately, for the prompt. Spotify keeps only the
+        last 50 plays, so the 4-week top tracks fill in a quiet week."""
+        counts, songs = {}, {}
+        try:
+            for song in self.spotify.recent_plays():
+                key = song_key(song.name, song.artists[0].name if song.artists else "")
+                counts[key] = counts.get(key, 0) + 1
+                songs.setdefault(key, song)
+            top = self.spotify.top_tracks(limit=limit, time_range="short_term")
+        except SpotifyError as e:
+            logger.warning("Could not read last week's plays (%s)", e)
+            return ""
+        lines = [
+            f"- {songs[k].name} by {songs[k].artists[0].name} ({n} plays)"
+            for k, n in sorted(counts.items(), key=lambda kv: -kv[1])
+            if n >= 2
+        ][:limit]
+        for song in top:
+            if len(lines) >= limit:
+                break
+            key = song_key(song.name, song.artists[0].name if song.artists else "")
+            if counts.get(key, 0) < 2:
+                lines.append(
+                    f"- {song.name} by {song.artists[0].name} (a recent top track)"
+                )
+        if not lines:
+            return ""
+        return "\n\nSongs the listener had on repeat this past week:\n" + "\n".join(
+            lines
+        )
 
     # ── playback ────────────────────────────────────────────────────────
     def _default_device(self):
