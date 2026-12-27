@@ -163,7 +163,7 @@ class TestSubmission:
         session, spotify = make_session(tmp_path, dry_run=True)
         result = session.submit("Drive", "", uris(1, 2, 3))
         assert result["ok"] is True
-        assert "dry run" in result["message"]
+        assert "dry run" not in result["message"].lower()  # Claude echoes it
         assert result["playlist_url"] is None
         assert spotify.created == []
         assert read_outcome(tmp_path)["dry_run"] is True
